@@ -21,20 +21,23 @@ import (
 	"net/netip"
 	"net/url"
 	"os"
+	"os/signal"
 	"sort"
 	"strconv"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"time"
 )
 
 const (
+	defaultProbeHost   = "speed.cloudflare.com"
+	maxCloudflareBytes = 10_000_000
+
 	defaultSmallBytes = 10 * 1024
 	defaultLargeBytes = 8 * 1024 * 1024
-	defaultWorkers    = 256
+	defaultWorkers    = 128
 	defaultTimeout    = 8 * time.Second
-	defaultTop        = 20
+	defaultTop        = 10
 )
 
 var cloudflareIPv4CIDRs = []string{
@@ -65,6 +68,9 @@ type config struct {
 	sampleSeed         uint64
 	maxCandidates      int
 	timeout            time.Duration
+	connectTimeout     time.Duration
+	finalists          int
+	rounds             int
 	top                int
 	probeHost          string
 	probePort          int
@@ -81,7 +87,6 @@ type trojanConfig struct {
 	Server   string
 	Port     string
 	SNI      string
-	ALPN     []string
 	Host     string
 	Path     string
 }
@@ -91,12 +96,11 @@ type result struct {
 	TCP             time.Duration
 	OuterTLS        time.Duration
 	WS              time.Duration
-	ProxyConnect    time.Duration
 	TTFB            time.Duration
 	SmallDownload   time.Duration
 	BytesDownloaded int64
 	ThroughputMbps  float64
-	Score           float64
+	SpeedMeasured   bool
 	Error           string
 }
 
@@ -115,12 +119,6 @@ func main() {
 	if err != nil {
 		fail("invalid trojan url: %v", err)
 	}
-	if cfg.probeHost == "" {
-		cfg.probeHost = "speed.cloudflare.com"
-	}
-	if cfg.probePath == "" {
-		cfg.probePath = "/__down?bytes=" + strconv.FormatInt(cfg.smallBytes+cfg.largeBytes, 10)
-	}
 
 	candidates, err := buildCandidates(cfg)
 	if err != nil {
@@ -130,65 +128,32 @@ func main() {
 		fail("no candidate IPv4 addresses")
 	}
 
+	// The link's own address is always measured so results have a baseline.
+	baseline, err := netip.ParseAddr(tc.Server)
+	if err != nil || !baseline.Is4() {
+		baseline = netip.Addr{}
+	} else {
+		candidates = appendMissing(candidates, baseline)
+	}
+
 	fmt.Fprintf(os.Stderr, "trojan target: %s:%s sni=%s ws_host=%s path=%s\n", tc.Server, tc.Port, tc.SNI, tc.Host, tc.Path)
-	fmt.Fprintf(os.Stderr, "probe target: https://%s:%d%s\n", cfg.probeHost, cfg.probePort, cfg.probePath)
-	fmt.Fprintf(os.Stderr, "candidates=%d workers=%d timeout=%s\n\n", len(candidates), cfg.workers, cfg.timeout)
-	printHeader()
+	fmt.Fprintf(os.Stderr, "candidates=%d workers=%d timeout=%s\n", len(candidates), cfg.workers, cfg.timeout)
 
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-
-	jobs := make(chan netip.Addr)
-	results := make(chan result)
-	var tested atomic.Uint64
-	var wg sync.WaitGroup
-
-	for i := 0; i < cfg.workers; i++ {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			for ip := range jobs {
-				res := probeCandidate(ctx, cfg, tc, ip)
-				tested.Add(1)
-				if res.Error == "" {
-					results <- res
-				} else if cfg.verbose {
-					fmt.Fprintf(os.Stderr, "%s failed: %s\n", ip, res.Error)
-				}
-			}
-		}()
-	}
-
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
+	defer stop()
 	go func() {
-		defer close(jobs)
-		for _, ip := range candidates {
-			select {
-			case <-ctx.Done():
-				return
-			case jobs <- ip:
-			}
-		}
+		<-ctx.Done()
+		stop() // a second Ctrl-C exits immediately
 	}()
 
-	go func() {
-		wg.Wait()
-		close(results)
-	}()
-
-	best := make([]result, 0, cfg.top)
-	for res := range results {
-		insertBest(&best, res, cfg.top)
-		printResult(res)
+	ranked := scan(ctx, cfg, tc, candidates, baseline)
+	if ctx.Err() != nil {
+		fmt.Fprintln(os.Stderr, "\ninterrupted; ranking what was measured so far")
 	}
-
-	fmt.Fprintf(os.Stderr, "\nscanned=%d working=%d\n", tested.Load(), len(best))
-	if len(best) > 0 {
-		fmt.Fprintln(os.Stderr, "\ntop results:")
-		printHeader()
-		for _, res := range best {
-			printResult(res)
-		}
+	if len(ranked) == 0 {
+		fail("no working addresses found")
 	}
+	printRanking(ranked, cfg.top, baseline)
 }
 
 func parseFlags() config {
@@ -197,15 +162,18 @@ func parseFlags() config {
 	flag.StringVar(&cfg.inputs, "ips", "", "comma-separated IPv4 addresses or CIDRs to scan")
 	flag.StringVar(&cfg.inputFile, "ip-file", "", "file containing IPv4 addresses or CIDRs, one per line")
 	flag.BoolVar(&cfg.fullCloudflare, "full-cloudflare", false, "scan embedded Cloudflare IPv4 ranges")
-	flag.IntVar(&cfg.workers, "workers", defaultWorkers, "concurrent scan workers")
+	flag.IntVar(&cfg.workers, "workers", defaultWorkers, "concurrent workers for the discovery stage")
 	flag.IntVar(&cfg.samplePerCIDR, "sample-per-cidr", 0, "sample N deterministic addresses from each /24 inside each CIDR instead of expanding every address")
 	flag.Uint64Var(&cfg.sampleSeed, "sample-seed", 0, "seed for deterministic address sampling within each /24")
 	flag.IntVar(&cfg.maxCandidates, "max-candidates", 0, "stop after N candidate addresses have been generated")
-	flag.DurationVar(&cfg.timeout, "timeout", defaultTimeout, "per-candidate timeout")
-	flag.IntVar(&cfg.top, "top", defaultTop, "number of top results to print again at the end")
-	flag.StringVar(&cfg.probeHost, "probe-host", "speed.cloudflare.com", "HTTPS host to fetch through the Trojan tunnel")
+	flag.DurationVar(&cfg.timeout, "timeout", defaultTimeout, "timeout for connecting and the small download")
+	flag.DurationVar(&cfg.connectTimeout, "connect-timeout", 2*time.Second, "TCP connect timeout")
+	flag.IntVar(&cfg.finalists, "finalists", 32, "number of lowest-latency addresses to speed test; 0 skips speed tests")
+	flag.IntVar(&cfg.rounds, "rounds", 5, "speed test rounds; the slower half is dropped after each round")
+	flag.IntVar(&cfg.top, "top", defaultTop, "number of top results to print")
+	flag.StringVar(&cfg.probeHost, "probe-host", defaultProbeHost, "HTTPS host to fetch through the Trojan tunnel")
 	flag.IntVar(&cfg.probePort, "probe-port", 443, "probe HTTPS port")
-	flag.StringVar(&cfg.probePath, "probe-path", "", "probe HTTPS path; default asks speed.cloudflare.com for small+large bytes")
+	flag.StringVar(&cfg.probePath, "probe-path", "", "probe HTTPS path; default asks speed.cloudflare.com for exactly the bytes needed")
 	flag.Int64Var(&cfg.smallBytes, "small-bytes", defaultSmallBytes, "bytes used for low-latency small download timing")
 	flag.Int64Var(&cfg.largeBytes, "large-bytes", defaultLargeBytes, "bytes used for throughput timing after the small download")
 	flag.DurationVar(&cfg.throughputDuration, "throughput-duration", 4*time.Second, "maximum time spent reading throughput bytes")
@@ -221,6 +189,21 @@ func parseFlags() config {
 	}
 	if cfg.samplePerCIDR < 0 {
 		fail("--sample-per-cidr cannot be negative")
+	}
+	if cfg.timeout <= 0 || cfg.connectTimeout <= 0 || cfg.throughputDuration <= 0 {
+		fail("--timeout, --connect-timeout and --throughput-duration must be positive")
+	}
+	if cfg.finalists < 0 {
+		fail("--finalists cannot be negative")
+	}
+	if cfg.rounds <= 0 {
+		fail("--rounds must be positive")
+	}
+	if cfg.probeHost == defaultProbeHost && cfg.probePath == "" && cfg.smallBytes+cfg.largeBytes > maxCloudflareBytes {
+		fail("--small-bytes plus --large-bytes cannot exceed %d: %s rejects larger downloads", maxCloudflareBytes, defaultProbeHost)
+	}
+	if cfg.probeHost == "" {
+		fail("--probe-host cannot be empty")
 	}
 	if cfg.top <= 0 {
 		fail("--top must be positive")
@@ -264,9 +247,8 @@ func parseTrojanURL(raw string) (trojanConfig, error) {
 		path = "/" + path
 	}
 
-	alpn := []string{"http/1.1"}
-	if rawALPN := q.Get("alpn"); rawALPN != "" {
-		alpn = splitList(rawALPN)
+	if t := q.Get("type"); t != "" && t != "ws" {
+		return trojanConfig{}, fmt.Errorf("unsupported transport %q: only ws is supported", t)
 	}
 
 	return trojanConfig{
@@ -274,7 +256,6 @@ func parseTrojanURL(raw string) (trojanConfig, error) {
 		Server:   u.Hostname(),
 		Port:     port,
 		SNI:      sni,
-		ALPN:     alpn,
 		Host:     host,
 		Path:     path,
 	}, nil
@@ -391,7 +372,7 @@ func samplePrefixPer24(prefix netip.Prefix, n int, seed uint64) []netip.Addr {
 	base := ipv4ToUint32(prefix.Addr())
 	size := uint64(1) << uint(32-prefix.Bits())
 	blocks := size / 256
-	out := make([]netip.Addr, 0, blocks*uint64(minInt(n, 256)))
+	out := make([]netip.Addr, 0, blocks*uint64(min(n, 256)))
 	for block := uint64(0); block < blocks; block++ {
 		blockPrefix := netip.PrefixFrom(uint32ToIPv4(base+uint32(block*256)), 24)
 		out = append(out, samplePrefix(blockPrefix, n, seed)...)
@@ -460,68 +441,56 @@ func mix64(x uint64) uint64 {
 	return x ^ (x >> 31)
 }
 
-func minInt(a, b int) int {
-	if a < b {
-		return a
-	}
-	return b
-}
-
-func probeCandidate(ctx context.Context, cfg config, tc trojanConfig, ip netip.Addr) result {
+// probeCandidate checks one address end to end. largeBytes > 0 also measures
+// throughput after the small download.
+func probeCandidate(parent context.Context, cfg config, tc trojanConfig, ip netip.Addr, largeBytes int64) result {
 	res := result{IP: ip}
-	candidateCtx, cancel := context.WithTimeout(ctx, cfg.timeout)
+	ctx, cancel := context.WithTimeout(parent, cfg.timeout)
 	defer cancel()
 
-	conn, tcpDur, err := dialTCP(candidateCtx, ip, tc.Port)
+	conn, tcpDur, err := dialTCP(ctx, ip, tc.Port, cfg.connectTimeout)
 	if err != nil {
 		res.Error = "tcp: " + err.Error()
 		return res
 	}
 	defer conn.Close()
+	// Unblock reads promptly when the scan is interrupted.
+	defer context.AfterFunc(parent, func() { conn.Close() })()
 	res.TCP = tcpDur
 
-	tlsConn, tlsDur, err := handshakeOuterTLS(candidateCtx, conn, tc, cfg.insecure)
+	tlsConn, tlsDur, err := handshakeOuterTLS(ctx, conn, tc, cfg.insecure)
 	if err != nil {
 		res.Error = "tls: " + err.Error()
 		return res
 	}
 	res.OuterTLS = tlsDur
 
-	wsConn, wsDur, err := websocketUpgrade(candidateCtx, tlsConn, tc)
+	wsConn, wsDur, err := websocketUpgrade(ctx, tlsConn, tc)
 	if err != nil {
 		res.Error = "websocket: " + err.Error()
 		return res
 	}
 	res.WS = wsDur
 
-	startProxy := time.Now()
 	if err := writeTrojanConnect(wsConn, tc.Password, cfg.probeHost, cfg.probePort); err != nil {
 		res.Error = "trojan connect: " + err.Error()
 		return res
 	}
-	res.ProxyConnect = time.Since(startProxy)
 
-	innerTLS, err := handshakeInnerTLS(candidateCtx, wsConn, cfg.probeHost)
+	innerTLS, err := handshakeInnerTLS(ctx, wsConn, cfg.probeHost)
 	if err != nil {
 		res.Error = "inner tls: " + err.Error()
 		return res
 	}
 
-	ttfb, smallDur, bytesRead, throughput, err := fetchProbe(candidateCtx, innerTLS, cfg)
-	if err != nil {
+	if err := fetchProbe(ctx, innerTLS, cfg, largeBytes, &res); err != nil {
 		res.Error = "probe fetch: " + err.Error()
-		return res
 	}
-	res.TTFB = ttfb
-	res.SmallDownload = smallDur
-	res.BytesDownloaded = bytesRead
-	res.ThroughputMbps = throughput
-	res.Score = scoreResult(res)
 	return res
 }
 
-func dialTCP(ctx context.Context, ip netip.Addr, port string) (net.Conn, time.Duration, error) {
-	d := net.Dialer{}
+func dialTCP(ctx context.Context, ip netip.Addr, port string, timeout time.Duration) (net.Conn, time.Duration, error) {
+	d := net.Dialer{Timeout: timeout}
 	start := time.Now()
 	conn, err := d.DialContext(ctx, "tcp4", net.JoinHostPort(ip.String(), port))
 	return conn, time.Since(start), err
@@ -532,8 +501,10 @@ func handshakeOuterTLS(ctx context.Context, conn net.Conn, tc trojanConfig, inse
 		_ = conn.SetDeadline(deadline)
 	}
 	tlsConn := tls.Client(conn, &tls.Config{
-		ServerName:         tc.SNI,
-		NextProtos:         tc.ALPN,
+		ServerName: tc.SNI,
+		// The WebSocket upgrade is HTTP/1.1 only, so the link's alpn is ignored:
+		// offering h2 would let Cloudflare select it and break the upgrade.
+		NextProtos:         []string{"http/1.1"},
 		InsecureSkipVerify: insecure,
 		MinVersion:         tls.VersionTLS12,
 	})
@@ -637,73 +608,61 @@ func handshakeInnerTLS(ctx context.Context, conn net.Conn, host string) (*tls.Co
 	return tlsConn, tlsConn.HandshakeContext(ctx)
 }
 
-func fetchProbe(ctx context.Context, conn net.Conn, cfg config) (time.Duration, time.Duration, int64, float64, error) {
+// fetchProbe fills in the download timings of res. The context deadline covers
+// the small download only; throughput has its own time budget, and running out
+// of that budget is a normal way for the measurement to end.
+func fetchProbe(ctx context.Context, conn net.Conn, cfg config, largeBytes int64, res *result) error {
 	if deadline, ok := ctx.Deadline(); ok {
 		_ = conn.SetDeadline(deadline)
 	}
+	want := cfg.smallBytes + largeBytes
 	reqPath := cfg.probePath
 	if reqPath == "" {
-		reqPath = "/"
+		reqPath = "/__down?bytes=" + strconv.FormatInt(want, 10)
 	}
 	req := fmt.Sprintf("GET %s HTTP/1.1\r\nHost: %s\r\nUser-Agent: trojan-scanner/0.1\r\nAccept: */*\r\nConnection: close\r\n\r\n", reqPath, cfg.probeHost)
 	start := time.Now()
 	if _, err := io.WriteString(conn, req); err != nil {
-		return 0, 0, 0, 0, err
+		return err
 	}
 
-	br := bufio.NewReader(conn)
-	resp, err := http.ReadResponse(br, &http.Request{Method: http.MethodGet})
+	resp, err := http.ReadResponse(bufio.NewReader(conn), &http.Request{Method: http.MethodGet})
 	if err != nil {
-		return 0, 0, 0, 0, err
+		return err
 	}
-	defer resp.Body.Close()
+	// The body is deliberately not closed: Close would drain what is left of
+	// it. The caller closes the connection.
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return 0, 0, 0, 0, fmt.Errorf("unexpected HTTP status %s", resp.Status)
+		return fmt.Errorf("unexpected HTTP status %s", resp.Status)
 	}
-	ttfb := time.Since(start)
+	res.TTFB = time.Since(start)
 
-	buf := make([]byte, 32*1024)
-	var total int64
 	smallStart := time.Now()
-	var smallDur time.Duration
-	throughputStart := time.Time{}
-	var throughputBytes int64
+	n, err := io.CopyN(io.Discard, resp.Body, cfg.smallBytes)
+	res.BytesDownloaded = n
+	if err != nil {
+		return fmt.Errorf("only downloaded %d of %d small bytes: %w", n, cfg.smallBytes, err)
+	}
+	res.SmallDownload = time.Since(smallStart)
+	if largeBytes <= 0 {
+		return nil
+	}
 
-	for total < cfg.smallBytes+cfg.largeBytes {
-		if !throughputStart.IsZero() && cfg.throughputDuration > 0 && time.Since(throughputStart) >= cfg.throughputDuration {
-			break
-		}
-		remaining := cfg.smallBytes + cfg.largeBytes - total
-		readSize := len(buf)
-		if remaining < int64(readSize) {
-			readSize = int(remaining)
-		}
-		n, err := resp.Body.Read(buf[:readSize])
-		if n > 0 {
-			total += int64(n)
-			if total >= cfg.smallBytes && smallDur == 0 {
-				smallDur = time.Since(smallStart)
-				throughputStart = time.Now()
-			} else if smallDur != 0 {
-				throughputBytes += int64(n)
-			}
-		}
-		if err != nil {
-			if errors.Is(err, io.EOF) {
-				break
-			}
-			return ttfb, smallDur, total, 0, err
-		}
+	speedStart := time.Now()
+	_ = conn.SetDeadline(speedStart.Add(cfg.throughputDuration))
+	n, err = io.CopyN(io.Discard, resp.Body, largeBytes)
+	elapsed := time.Since(speedStart).Seconds()
+	res.BytesDownloaded += n
+	var netErr net.Error
+	timedOut := errors.As(err, &netErr) && netErr.Timeout()
+	if err != nil && !timedOut && !errors.Is(err, io.EOF) {
+		return fmt.Errorf("throughput: %w", err)
 	}
-	if smallDur == 0 {
-		return ttfb, 0, total, 0, fmt.Errorf("only downloaded %d bytes before small-byte threshold %d", total, cfg.smallBytes)
+	res.SpeedMeasured = true
+	if elapsed > 0 {
+		res.ThroughputMbps = float64(n*8) / elapsed / 1_000_000
 	}
-	throughputSeconds := time.Since(throughputStart).Seconds()
-	var mbps float64
-	if throughputSeconds > 0 && throughputBytes > 0 {
-		mbps = float64(throughputBytes*8) / throughputSeconds / 1_000_000
-	}
-	return ttfb, smallDur, total, mbps, nil
+	return nil
 }
 
 func sha224Hex(s string) string {
@@ -851,51 +810,6 @@ func (c *wsConn) writeFrame(opcode byte, payload []byte) error {
 	}
 	_, err := c.conn.Write(masked)
 	return err
-}
-
-func scoreResult(r result) float64 {
-	latencyMS := float64((r.TCP + r.OuterTLS + r.WS + r.TTFB).Milliseconds())
-	smallMS := float64(r.SmallDownload.Milliseconds())
-	if latencyMS < 1 {
-		latencyMS = 1
-	}
-	if smallMS < 1 {
-		smallMS = 1
-	}
-	throughput := r.ThroughputMbps
-	if throughput < 0.1 {
-		throughput = 0.1
-	}
-	return throughput * 1000 / (latencyMS + smallMS)
-}
-
-func insertBest(best *[]result, res result, limit int) {
-	*best = append(*best, res)
-	sort.Slice(*best, func(i, j int) bool {
-		return (*best)[i].Score > (*best)[j].Score
-	})
-	if len(*best) > limit {
-		*best = (*best)[:limit]
-	}
-}
-
-func printHeader() {
-	fmt.Printf("%-15s %8s %8s %8s %8s %9s %9s %10s %8s\n",
-		"ip", "tcp", "tls", "ws", "ttfb", "10kb", "mbps", "score", "bytes")
-}
-
-func printResult(r result) {
-	fmt.Printf("%-15s %8s %8s %8s %8s %9s %9.2f %10.2f %8d\n",
-		r.IP,
-		formatDuration(r.TCP),
-		formatDuration(r.OuterTLS),
-		formatDuration(r.WS),
-		formatDuration(r.TTFB),
-		formatDuration(r.SmallDownload),
-		r.ThroughputMbps,
-		r.Score,
-		r.BytesDownloaded,
-	)
 }
 
 func formatDuration(d time.Duration) string {
